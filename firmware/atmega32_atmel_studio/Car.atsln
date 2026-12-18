@@ -1,20 +1,360 @@
-﻿
-Microsoft Visual Studio Solution File, Format Version 11.00
-# Atmel Studio Solution File, Format Version 11.00
-Project("{54F91283-7BC4-4236-8FF9-10F437C3AD48}") = "GccApplication5", "GccApplication5\GccApplication5.cproj", "{B6AEBCA2-ED43-421D-9DDF-0CF9EA7FE950}"
-EndProject
-Global
-	GlobalSection(SolutionConfigurationPlatforms) = preSolution
-		Debug|AVR = Debug|AVR
-		Release|AVR = Release|AVR
-	EndGlobalSection
-	GlobalSection(ProjectConfigurationPlatforms) = postSolution
-		{B6AEBCA2-ED43-421D-9DDF-0CF9EA7FE950}.Debug|AVR.ActiveCfg = Debug|AVR
-		{B6AEBCA2-ED43-421D-9DDF-0CF9EA7FE950}.Debug|AVR.Build.0 = Debug|AVR
-		{B6AEBCA2-ED43-421D-9DDF-0CF9EA7FE950}.Release|AVR.ActiveCfg = Release|AVR
-		{B6AEBCA2-ED43-421D-9DDF-0CF9EA7FE950}.Release|AVR.Build.0 = Release|AVR
-	EndGlobalSection
-	GlobalSection(SolutionProperties) = preSolution
-		HideSolutionNode = FALSE
-	EndGlobalSection
-EndGlobal
+#define F_CPU 1000000UL
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <stdint.h>
+#include <util/delay.h>
+
+#define DEADZONE          10
+
+#define MOTOR_MIN_PWM     70
+
+static const uint8_t gear_limit[4] = { 120, 165, 210, 255 };
+
+#define LINK_TIMEOUT_TICKS 20
+
+#define BTN_CROSS     (1 << 0)
+#define BTN_CIRCLE    (1 << 1)
+#define BTN_SQUARE    (1 << 2)
+#define BTN_TRIANGLE  (1 << 3)
+#define BTN_L1        (1 << 4)
+#define BTN_R1        (1 << 5)
+#define BTN_START     (1 << 6)
+#define BTN_SELECT    (1 << 7)
+
+#define DF_BIT_US    96
+#define DF_PLAY_CMD  0x03
+#define DF_VOLUME    30
+
+#define RX_LEN   7
+#define RX_H1    0xAA
+#define RX_H2    0x55
+
+#define TX_HDR   0xA5
+
+volatile uint8_t analog_value = 128;
+volatile uint8_t buttons      = 0;
+volatile uint8_t l2_value     = 0;
+volatile uint8_t r2_value     = 0;
+volatile uint8_t tick         = 0;
+volatile uint8_t link_timeout = 0;
+
+void UART_Init(void)
+{
+	UCSRA = (1 << U2X);
+	UBRRH = 0;
+	UBRRL = 12;
+	UCSRC = (1 << URSEL) | (1 << UCSZ1) | (1 << UCSZ0);
+	UCSRB = (1 << RXEN) | (1 << TXEN) | (1 << RXCIE);
+}
+
+void UART_Send(uint8_t data)
+{
+	while (!(UCSRA & (1 << UDRE)));
+	UDR = data;
+}
+
+static void Send_Frame(uint8_t id, uint8_t val)
+{
+	UART_Send(TX_HDR);
+	UART_Send(id);
+	UART_Send(val);
+	UART_Send((uint8_t)(id + val + 0x5A));
+}
+
+ISR(USART_RXC_vect)
+{
+	static uint8_t w[RX_LEN];
+	uint8_t data = UDR;
+
+	for (uint8_t i = 0; i < RX_LEN - 1; i++)
+		w[i] = w[i + 1];
+	w[RX_LEN - 1] = data;
+
+	if (w[0] == RX_H1 && w[1] == RX_H2 &&
+	    (uint8_t)(w[2] + w[3] + w[4] + w[5] + 0x5A) == w[6])
+	{
+		analog_value = w[2];
+		buttons      = w[3];
+		l2_value     = w[4];
+		r2_value     = w[5];
+		link_timeout = 0;
+	}
+}
+
+void Timer1_Init(void)
+{
+	DDRD |= (1 << PD5);
+	TCCR1A = (1 << WGM11) | (1 << COM1A1);
+	TCCR1B = (1 << WGM12) | (1 << WGM13) | (1 << CS10);
+	ICR1 = 19999;
+	OCR1A = 1500;
+}
+
+void Motor_Init(void)
+{
+	DDRC |= (1 << PC0) | (1 << PC1);
+	DDRD |= (1 << PD7);
+	TCCR2 = (1 << WGM21) | (1 << WGM20) | (1 << COM21) | (1 << CS20);
+	OCR2 = 0;
+}
+
+void Motor_Coast(void)
+{
+	PORTC &= ~((1 << PC0) | (1 << PC1));
+	OCR2 = 0;
+}
+
+void Motor_Brake(void)
+{
+	PORTC |= (1 << PC0) | (1 << PC1);
+	OCR2 = 255;
+}
+
+void Motor_Forward(uint8_t speed)
+{
+	PORTC |= (1 << PC0);
+	PORTC &= ~(1 << PC1);
+	OCR2 = speed;
+}
+
+void Motor_Reverse(uint8_t speed)
+{
+	PORTC &= ~(1 << PC0);
+	PORTC |= (1 << PC1);
+	OCR2 = speed;
+}
+
+static uint8_t Motor_Scale(uint8_t diff, uint8_t limit)
+{
+	return (uint8_t)(MOTOR_MIN_PWM +
+	       ((uint16_t)(diff - 1) * (uint16_t)(limit - MOTOR_MIN_PWM)) / 254);
+}
+
+ISR(TIMER0_OVF_vect)
+{
+	tick = 1;
+
+	if (link_timeout < 255) link_timeout++;
+
+	if (link_timeout > LINK_TIMEOUT_TICKS)
+	{
+		analog_value = 128;
+		buttons      = 0;
+		l2_value     = 0;
+		r2_value     = 0;
+	}
+}
+
+void Timer0_Init(void)
+{
+	TCCR0 = (1 << CS01) | (1 << CS00);
+	TIMSK |= (1 << TOIE0);
+}
+
+void Sensor_Init(void)
+{
+	DDRA &= ~(1 << PA1);
+	PORTA |= (1 << PA1);
+}
+
+static void SW_UART_Write(uint8_t data)
+{
+	uint8_t sreg = SREG;
+	cli();
+
+	PORTB &= ~(1 << PB0);
+	_delay_us(DF_BIT_US);
+
+	for (uint8_t i = 0; i < 8; i++)
+	{
+		if (data & 1) PORTB |= (1 << PB0);
+		else          PORTB &= ~(1 << PB0);
+		data >>= 1;
+		_delay_us(DF_BIT_US);
+	}
+
+	PORTB |= (1 << PB0);
+	_delay_us(DF_BIT_US);
+
+	SREG = sreg;
+}
+
+static void DF_SendCmd(uint8_t cmd, uint8_t p_hi, uint8_t p_lo)
+{
+	uint16_t sum = 0xFF + 0x06 + cmd + 0x00 + p_hi + p_lo;
+	uint16_t chk = (uint16_t)(0 - sum);
+
+	uint8_t frame[10] = {
+		0x7E, 0xFF, 0x06, cmd, 0x00, p_hi, p_lo,
+		(uint8_t)(chk >> 8), (uint8_t)chk, 0xEF
+	};
+
+	for (uint8_t i = 0; i < 10; i++)
+	{
+		SW_UART_Write(frame[i]);
+		_delay_us(50);
+	}
+}
+
+void DF_Play(uint16_t track)
+{
+	DF_SendCmd(DF_PLAY_CMD, (uint8_t)(track >> 8), (uint8_t)track);
+}
+
+void DF_Init(void)
+{
+	DDRB  |= (1 << PB0);
+	PORTB |= (1 << PB0);
+
+	for (uint8_t i = 0; i < 20; i++)
+		_delay_ms(100);
+
+	DF_SendCmd(0x09, 0, 2);
+	_delay_ms(200);
+	DF_SendCmd(0x06, 0, DF_VOLUME);
+	_delay_ms(100);
+	DF_SendCmd(0x06, 0, DF_VOLUME);
+}
+
+int main(void)
+{
+	UART_Init();
+	Timer1_Init();
+	Timer0_Init();
+	Motor_Init();
+	Sensor_Init();
+
+	DDRA |= (1 << PA0);
+
+	sei();
+	DF_Init();
+
+	uint8_t val;
+	uint16_t pulse;
+	uint8_t b;
+	uint8_t last_b;
+	uint8_t pressed;
+	uint8_t gear_select = 1;
+	uint8_t last_gear;
+	uint8_t limit = gear_limit[0];
+	uint8_t r2, l2, speed;
+	uint8_t rumble, last_rumble;
+	uint8_t sens, last_sens, hit;
+	uint8_t gear_sound;
+	uint8_t refresh = 0;
+
+	while (1)
+	{
+		OCR1A = 1500;
+		Motor_Coast();
+
+		while (buttons & BTN_START);
+		while (!(buttons & BTN_START));
+
+		DF_Play(1);
+
+		while (buttons & BTN_START);
+
+		last_b = buttons;
+		last_gear = 0;
+		last_rumble = 0;
+		hit = 0;
+		last_sens = PINA & (1 << PA1);
+
+		while (1)
+		{
+			b = buttons;
+			pressed = b & ~last_b;
+
+			if (pressed & BTN_START)
+				break;
+
+			if (pressed & BTN_CROSS)
+				PORTA ^= (1 << PA0);
+
+			if (pressed & BTN_TRIANGLE)
+				DF_Play(2);
+
+			if ((pressed & BTN_R1) && gear_select < 4)
+				gear_select++;
+
+			if ((pressed & BTN_L1) && gear_select > 1)
+				gear_select--;
+
+			if (gear_select != last_gear)
+			{
+				gear_sound = (last_gear != 0);
+				last_gear  = gear_select;
+				limit      = gear_limit[gear_select - 1];
+
+				Send_Frame(0x05, gear_select);
+				if (gear_sound) DF_Play(3);
+			}
+
+			val = analog_value;
+			if (val >= 118 && val <= 138) val = 128;
+			pulse = 1000 + ((uint32_t)val * 1000) / 255;
+			OCR1A = pulse;
+
+			r2 = r2_value;
+			l2 = l2_value;
+			if (r2 < DEADZONE) r2 = 0;
+			if (l2 < DEADZONE) l2 = 0;
+
+			rumble = 0;
+
+			if (b & BTN_CIRCLE)
+			{
+				Motor_Brake();
+			}
+			else if (r2 > l2)
+			{
+				speed = Motor_Scale(r2 - l2, limit);
+				Motor_Forward(speed);
+				rumble = speed;
+			}
+			else if (l2 > r2)
+			{
+				speed = Motor_Scale(l2 - r2, limit);
+				Motor_Reverse(speed);
+				rumble = speed;
+			}
+			else
+			{
+				Motor_Coast();
+			}
+
+			sens = PINA & (1 << PA1);
+			if (sens != last_sens)
+			{
+				hit = 1;
+				last_sens = sens;
+			}
+
+			if (tick)
+			{
+				tick = 0;
+				refresh++;
+
+				if (rumble != last_rumble || (refresh & 0x07) == 0)
+				{
+					Send_Frame(0x06, rumble);
+					last_rumble = rumble;
+				}
+
+				if ((refresh & 0x3F) == 0)
+					Send_Frame(0x05, gear_select);
+
+				if (hit)
+				{
+					Send_Frame(0x07, 1);
+					hit = 0;
+				}
+			}
+
+			last_b = b;
+		}
+
+		Send_Frame(0x06, 0);
+	}
+}
