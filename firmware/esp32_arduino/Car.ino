@@ -5,21 +5,33 @@
 #define UART_RX      16
 #define UART_BAUD    9600
 
-#define COLLISION_MS 300
+#define COLLISION_MS     300
+#define CTRL_PERIOD_MS   20
+#define PS3_STALE_MS     500
+#define AVR_STALE_MS     1000
 
 uint8_t       player_led      = 1;
 uint8_t       speed_val       = 0;
 unsigned long collision_until = 0;
 unsigned long last_check_ms   = 0;
 unsigned long last_sent_ms    = 0;
+unsigned long last_ctrl_ms    = 0;
+unsigned long last_avr_ms     = 0;
 uint8_t       last_big        = 0;
 uint8_t       last_small      = 0;
 bool          force_send      = false;
+volatile unsigned long last_report_ms = 0;
 
-void notify() {
+void sendControlFrame(uint8_t lx, uint8_t buttons, uint8_t l2, uint8_t r2) {
+    uint8_t f[7] = {
+        0xAA, 0x55, lx, buttons, l2, r2,
+        (uint8_t)(lx + buttons + l2 + r2 + 0x5A)
+    };
+    Serial2.write(f, sizeof(f));
+}
+
+void sendCurrentState() {
     uint8_t lx = (uint8_t)(Ps3.data.analog.stick.lx + 128);
-    Serial2.write(0x01);
-    Serial2.write(lx);
 
     uint8_t buttons = 0;
     if (Ps3.data.button.cross)    buttons |= (1 << 0);
@@ -31,17 +43,17 @@ void notify() {
     if (Ps3.data.button.start)    buttons |= (1 << 6);
     if (Ps3.data.button.select)   buttons |= (1 << 7);
 
-    Serial2.write(0x02);
-    Serial2.write(buttons);
+    sendControlFrame(lx, buttons,
+                     (uint8_t)Ps3.data.analog.button.l2,
+                     (uint8_t)Ps3.data.analog.button.r2);
+}
 
-    Serial2.write(0x03);
-    Serial2.write((uint8_t)Ps3.data.analog.button.l2);
-
-    Serial2.write(0x04);
-    Serial2.write((uint8_t)Ps3.data.analog.button.r2);
+void notify() {
+    last_report_ms = millis();
 }
 
 void onConnect() {
+    last_report_ms = millis();
     digitalWrite(LED_PIN, HIGH);
     player_led = 1;
     Ps3.setPlayer(1);
@@ -60,6 +72,37 @@ void sendRumble(uint8_t left, uint8_t right) {
     ps3Cmd(cmd);
 }
 
+void parseAvr() {
+    static uint8_t w[4];
+
+    while (Serial2.available()) {
+        uint8_t d = Serial2.read();
+        w[0] = w[1]; w[1] = w[2]; w[2] = w[3]; w[3] = d;
+
+        if (w[0] != 0xA5) continue;
+        if ((uint8_t)(w[1] + w[2] + 0x5A) != w[3]) continue;
+
+        uint8_t id  = w[1];
+        uint8_t val = w[2];
+        last_avr_ms = millis();
+
+        switch (id) {
+            case 0x05:
+                if (val >= 1 && val <= 4 && val != player_led) {
+                    player_led = val;
+                    force_send = true;
+                }
+                break;
+            case 0x06:
+                speed_val = val;
+                break;
+            case 0x07:
+                collision_until = millis() + COLLISION_MS;
+                break;
+        }
+    }
+}
+
 void setup() {
     pinMode(LED_PIN, OUTPUT);
     Serial2.begin(UART_BAUD, SERIAL_8N1, UART_RX, UART_TX);
@@ -70,42 +113,32 @@ void setup() {
 }
 
 void loop() {
+    unsigned long now = millis();
+
+    parseAvr();
+
     if (!Ps3.isConnected()) {
         digitalWrite(LED_PIN, LOW);
-        while (Serial2.available()) Serial2.read();
+        speed_val = 0;
+        collision_until = 0;
+        last_big = last_small = 0;
+
+        if (now - last_ctrl_ms >= CTRL_PERIOD_MS) {
+            last_ctrl_ms = now;
+            sendControlFrame(128, 0, 0, 0);
+        }
         return;
     }
 
-    while (Serial2.available() >= 2) {
-        uint8_t id = Serial2.peek();
+    if (now - last_ctrl_ms >= CTRL_PERIOD_MS) {
+        last_ctrl_ms = now;
 
-        if (id < 0x05 || id > 0x07) {
-            Serial2.read();
-            continue;
-        }
-
-        Serial2.read();
-        uint8_t val = Serial2.read();
-
-        switch (id) {
-            case 0x05:
-                if (val >= 1 && val <= 4) {
-                    player_led = val;
-                    force_send = true;
-                }
-                break;
-
-            case 0x06:
-                speed_val = val;
-                break;
-
-            case 0x07:
-                collision_until = millis() + COLLISION_MS;
-                break;
-        }
+        bool stale = PS3_STALE_MS && (now - last_report_ms > PS3_STALE_MS);
+        if (stale) sendControlFrame(128, 0, 0, 0);
+        else       sendCurrentState();
     }
 
-    unsigned long now = millis();
+    if (now - last_avr_ms > AVR_STALE_MS) speed_val = 0;
 
     if (now - last_check_ms >= 50) {
         last_check_ms = now;
